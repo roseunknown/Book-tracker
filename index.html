@@ -4946,22 +4946,56 @@ input[type="range"]::-moz-range-thumb {
 
 /* Streak Expanded Modal 1990-2038 Calendar Grid & Controls */
 .streak-cal-modal {
+  width: min(560px, calc(100vw - 24px));
   max-width: 560px !important;
-  padding: 22px 24px 24px;
+  max-height: 90vh;
+  padding: 0;
   text-align: center;
-  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.streak-cal-head {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 22px 8px;
+}
+.streak-cal-body {
+  display: block;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 4px 22px 22px;
 }
 .streak-style-strip {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
-  overflow-x: auto;
-  padding: 2px 2px 6px;
+  padding: 4px 0 6px;
   margin-bottom: 12px;
-  justify-content: flex-start;
-  scrollbar-width: none;
+  justify-content: center;
+  align-items: center;
 }
-.streak-style-strip::-webkit-scrollbar { display: none; }
+.bselect-trigger.is-streak-select {
+  width: auto !important;
+  min-width: 0;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #FBF7EF;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  gap: 5px;
+}
+.bselect-trigger.is-streak-select:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: var(--accent);
+}
 .streak-style-pill {
   flex-shrink: 0;
   display: inline-flex;
@@ -5034,7 +5068,7 @@ input[type="range"]::-moz-range-thumb {
   align-items: center;
   justify-content: center;
   gap: 3px;
-  min-height: 50px;
+  min-height: 44px;
   cursor: pointer;
   transition: transform 0.15s var(--ease-spring), border-color 0.15s, background 0.15s;
 }
@@ -5371,7 +5405,7 @@ input[type="range"]::-moz-range-thumb {
 const DEFAULT_SUPABASE_URL = "https://cgfcobkqqjxqqyqrlnwa.supabase.co";
 const DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_T2_OQBWIYkNGqA3h3IoJlA_Evo1Z0SS";
 const DEVELOPER_EMAIL = ""; // Optional: enter your login email here to unlock the in-app "Publish Update" tool for all users
-const APP_VERSION = "v27.4";
+const APP_VERSION = "v27.5";
 const APP_RELEASE_NOTES = [
   {
     version: "v27.0",
@@ -7891,12 +7925,14 @@ function getStreakDateStatus(iso) {
 
   // Rich realistic demo streak in Dec 2026 so demo users can immediately see read + freeze days
   if (appState.mode === 'demo') {
+    const todayIso = getTodayIso();
     if (iso === '2026-12-14') return 'freeze';
     if (iso.startsWith('2026-12-')) {
       const dn = Number(iso.slice(8, 10));
-      if (dn >= 1 && dn <= 28 && dn !== 14) return 'read';
+      const maxDemoDay = todayIso.startsWith('2026-12-') ? Number(todayIso.slice(8, 10)) : 28;
+      if (dn >= 1 && dn <= maxDemoDay && dn !== 14) return 'read';
     }
-    if (iso === getTodayIso()) return 'read';
+    if (iso === todayIso) return 'read';
   }
   return 'empty';
 }
@@ -9561,11 +9597,12 @@ function openStreakModal(tab) {
 
   openModal(`
     <div class="modal-card dark-modal streak-cal-modal">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <span class="mono" style="font-size:10.5px;color:rgba(251,247,239,0.55);">best: ${bestStreak} days · 1990–2038</span>
-        <button style="color:#fff;font-size:18px;" onclick="appState.streakEditToday=false;closeModal(true)">✕</button>
+      <div class="streak-cal-head">
+        <span class="mono" style="font-size:10.5px;color:rgba(251,247,239,0.58);">best: ${bestStreak} days · 1990–2038</span>
+        <button type="button" style="color:#fff;font-size:18px;width:28px;height:28px;border-radius:50%;background:rgba(255,255,255,0.08);display:inline-flex;align-items:center;justify-content:center;" onclick="appState.streakEditToday=false;closeModal(true)">✕</button>
       </div>
-      <div style="font-family:var(--font-display);font-size:52px;font-weight:800;line-height:1;margin-top:4px;">${streak}</div>
+      <div class="streak-cal-body">
+      <div style="font-family:var(--font-display);font-size:46px;font-weight:800;line-height:1;margin-top:2px;">${streak}</div>
       <div style="font-weight:700;font-size:16.5px;margin-top:4px;">days in a row<span class="accent-star">*</span></div>
 
       <!-- Interactive "You Read Today" Toggle + "What Did You Read?" Prompt -->
@@ -9681,6 +9718,7 @@ function openStreakModal(tab) {
           <div><div style="font-weight:700;font-size:13.5px;">hide streak on home</div><div class="mono" style="font-size:10.5px;opacity:0.65;">for when it starts to feel like a chore</div></div>
           <div class="switch ${s.hideStreak ? 'on' : ''}" onclick="appState.data.settings.hideStreak=!appState.data.settings.hideStreak;scheduleSave();openStreakModal('${activeTab}');renderHomeView();"></div>
         </div>
+      </div>
       </div>
     </div>
   `);
@@ -19784,7 +19822,7 @@ function openDrawer(type) {
         </div>
         <div class="card" style="padding:13px 16px;display:flex;justify-content:space-between;align-items:center;">
           <span style="font-weight:700;font-size:14px;">app version</span>
-          <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">v27.4 · blossom*</span>
+          <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">v27.5 · blossom*</span>
         </div>
 
         <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:10px;">
@@ -20139,8 +20177,9 @@ function enhanceBlossomSelects(root=document) {
 
     const btn = document.createElement('button');
     btn.type = 'button';
-    const isPillDark = sel.classList.contains('pill-btn') && sel.classList.contains('dark');
-    btn.className = 'bselect-trigger' + (isPillDark ? ' is-pill-dark' : '');
+    const isStreakDark = sel.classList.contains('streak-dark-select');
+    const isPillDark = (sel.classList.contains('pill-btn') && sel.classList.contains('dark')) || isStreakDark;
+    btn.className = 'bselect-trigger' + (isPillDark ? ' is-pill-dark' : '') + (isStreakDark ? ' is-streak-select' : '');
 
     // Preserve compact inline sizing styles from the original <select>
     if (sel.style.width) btn.style.width = sel.style.width;
