@@ -5598,7 +5598,7 @@ input[type="range"]::-moz-range-thumb {
 const DEFAULT_SUPABASE_URL = "https://cgfcobkqqjxqqyqrlnwa.supabase.co";
 const DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_T2_OQBWIYkNGqA3h3IoJlA_Evo1Z0SS";
 const DEVELOPER_EMAIL = "modij31438@vegeox.com"; // Optional: enter your login email here to unlock the in-app "Publish Update" tool for all users
-const APP_VERSION = "v27.8";
+const APP_VERSION = "v27.10";
 const APP_RELEASE_NOTES = [
   {
     version: "v27.0",
@@ -5913,8 +5913,6 @@ function sanitizeBookSearchQuery(q) {
 }
 
 function getBookBridgeEndpoint() {
-  const custom = (localStorage.getItem('otium_bridge_url') || appState?.data?.settings?.bookBridgeUrl || '').trim();
-  if (custom) return custom.replace(/\/+$/, '');
   const cfg = getSupabaseConfig();
   if (cfg.url) return cfg.url.replace(/\/+$/, '') + '/functions/v1/book-bridge';
   return '';
@@ -5923,7 +5921,7 @@ function getBookBridgeEndpoint() {
 async function callBookBridgeEdge(payload, opts={}) {
   const endpoint = getBookBridgeEndpoint();
   if (!endpoint) {
-    return { ok: false, code: 'NO_ENDPOINT', error: 'Supabase URL is not configured yet.' };
+    return { ok: false, code: 'NO_ENDPOINT', error: 'Cloud service unavailable.' };
   }
   const cfg = getSupabaseConfig();
   let authToken = cfg.key || '';
@@ -5955,7 +5953,7 @@ async function callBookBridgeEdge(payload, opts={}) {
     if (!res.ok) {
       const errMsg = data?.error || data?.message || `HTTP ${res.status}`;
       if (res.status === 404) {
-        window._bookBridgeState = { checked: true, ok: false, hardcoverConfigured: false, error: 'book-bridge function not deployed yet (404)' };
+        window._bookBridgeState = { checked: true, ok: false, hardcoverConfigured: false, error: 'Service unavailable' };
       }
       return { ok: false, code: `HTTP_${res.status}`, error: errMsg, data };
     }
@@ -5967,28 +5965,11 @@ async function callBookBridgeEdge(payload, opts={}) {
         error: ''
       };
     }
-    return data || { ok: false, error: 'Empty response from book-bridge' };
+    return data || { ok: false, error: 'Empty response from server' };
   } catch (e) {
     if (tid) clearTimeout(tid);
-    return { ok: false, code: 'NETWORK', error: e?.name === 'AbortError' ? 'Edge Function timed out' : (e?.message || 'Network error') };
+    return { ok: false, code: 'NETWORK', error: e?.name === 'AbortError' ? 'Request timed out' : (e?.message || 'Network error') };
   }
-}
-
-async function testBookBridgeConnection(showFeedback=true) {
-  const res = await callBookBridgeEdge({ action: 'ping' }, { timeoutMs: 8000 });
-  if (res && res.ok) {
-    window._bookBridgeState = { checked: true, ok: true, hardcoverConfigured: !!res.hardcoverConfigured, error: '' };
-    if (showFeedback) {
-      showToast(res.hardcoverConfigured
-        ? 'Book Bridge & Hardcover API connected ✨'
-        : 'Book Bridge connected! Set HARDCOVER_API_TOKEN secret for Hardcover search.');
-    }
-  } else {
-    window._bookBridgeState = { checked: true, ok: false, hardcoverConfigured: false, error: res?.error || 'Could not reach book-bridge' };
-    if (showFeedback) showToast('Book Bridge error: ' + (res?.error || 'check deployment'));
-  }
-  if (appState.activeDrawer === 'settings') openDrawer('settings');
-  return window._bookBridgeState;
 }
 
 function verifyImageLoadInBrowser(url, timeoutMs=6500) {
@@ -6040,7 +6021,8 @@ function compressDataUrlForCover(dataUrl, maxW=680) {
 
 async function fetchAppleBooksCover(title, author, isbn) {
   const cleanIsbn = String(isbn || '').replace(/[^0-9X]/gi, '');
-  const cleanTitle = String(title || '').replace(/\s*\(Collector's Ed\.[^)]*\)\s*/i, '').trim();
+  const cleanTitle = sanitizeBookSearchQuery(String(title || '').replace(/\s*\(Collector's Ed\.[^)]*\)\s*/i, ''));
+  const cleanAuthor = sanitizeBookSearchQuery(author || '');
   try {
     if (cleanIsbn.length >= 10) {
       const lk = await fetchJsonp(`https://itunes.apple.com/lookup?isbn=${encodeURIComponent(cleanIsbn)}`, 4500);
@@ -6048,15 +6030,28 @@ async function fetchAppleBooksCover(title, author, isbn) {
       if (hit) return upgradeAppleArtworkUrl(hit.artworkUrl100 || hit.artworkUrl60);
     }
     if (cleanTitle) {
-      const term = `${cleanTitle} ${author || ''}`.trim();
-      const sr = await fetchJsonp(`https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=ebook&entity=ebook&limit=4`, 4500);
-      const items = sr?.results || [];
+      const term = `${cleanTitle} ${cleanAuthor}`.trim();
       const lowTitle = cleanTitle.toLowerCase();
-      const best = items.find(r => (r.trackName || '').toLowerCase().includes(lowTitle)) || items[0];
-      if (best && (best.artworkUrl100 || best.artworkUrl60)) {
-        return upgradeAppleArtworkUrl(best.artworkUrl100 || best.artworkUrl60);
+      for (const media of ['ebook', 'audiobook']) {
+        const sr = await fetchJsonp(`https://itunes.apple.com/search?term=${encodeURIComponent(term)}&media=${media}&entity=${media}&limit=4`, 4500);
+        const items = sr?.results || [];
+        const best = items.find(r => ((r.trackName || r.collectionName || '').toLowerCase().includes(lowTitle))) || items[0];
+        if (best && (best.artworkUrl100 || best.artworkUrl60)) {
+          return upgradeAppleArtworkUrl(best.artworkUrl100 || best.artworkUrl60);
+        }
       }
     }
+  } catch (e) {}
+  return '';
+}
+
+async function fetchHardcoverCover(title, author, isbn) {
+  const q = sanitizeBookSearchQuery(isbn || `${title || ''} ${author || ''}`);
+  if (!q) return '';
+  try {
+    const hits = await searchHardcoverSource(q, 3);
+    const best = hits.find(h => h.cover);
+    return best ? best.cover : '';
   } catch (e) {}
   return '';
 }
@@ -6104,7 +6099,8 @@ async function fetchOpenLibraryCover(title, author, isbn) {
 
 async function fetchMultiSourceCover(title, author, isbn) {
   const cleanTitle = String(title || '').replace(/\s*\(Collector's Ed\.[^)]*\)\s*/i, '').trim();
-  let url = await fetchAppleBooksCover(cleanTitle, author, isbn);
+  let url = await fetchHardcoverCover(cleanTitle, author, isbn);
+  if (!url) url = await fetchAppleBooksCover(cleanTitle, author, isbn);
   if (!url) url = await fetchBookcoverApiCover(cleanTitle, author, isbn);
   if (!url) url = await fetchOpenLibraryCover(cleanTitle, author, isbn);
   if (!url) url = await fetchGoogleBooksCover(cleanTitle, author, isbn);
@@ -7919,8 +7915,8 @@ let appState = {
    ========================================================================== */
 function getSupabaseConfig() {
   return {
-    url: localStorage.getItem('otium_sb_url') || DEFAULT_SUPABASE_URL,
-    key: localStorage.getItem('otium_sb_key') || DEFAULT_SUPABASE_ANON_KEY
+    url: DEFAULT_SUPABASE_URL,
+    key: DEFAULT_SUPABASE_ANON_KEY
   };
 }
 function initSupabase() {
@@ -8967,7 +8963,7 @@ function renderCoverShelfUnitsHtml(units, rowIdx, opts={}) {
               <button type="button" class="shelf-upright-series-tag"${seriesDrag} title="Tap to cycle · drag tag to move entire series" onclick="${compactHome ? `openBookModal('${u.items[0].book.id}')` : `cycleCoverSeriesStack('${allIdsCsv}')`}">
                 <span>${esc(u.seriesName)} · ${count}</span>
               </button>
-              ${!compactHome && u.seriesKey ? `<button type="button" class="series-flip-mini" title="Lay this series flat" onclick="event.stopPropagation();toggleSeriesShelfOrientation('${esc(u.seriesKey)}', false)">▤</button>` : ''}
+              ${!compactHome && u.seriesKey ? `<button type="button" class="series-flip-mini" title="Lay this series flat" onclick="event.stopPropagation();toggleSeriesShelfOrientation('${esc(u.seriesKey).replace(/'/g, "\\'")}', false)">▤</button>` : ''}
             </div>
           ` : ''}
           <div class="shelf-series-upright-row ${rowCls}">
@@ -9026,7 +9022,7 @@ function renderCoverShelfUnitsHtml(units, rowIdx, opts={}) {
           ${u.seriesName ? `
             <div style="display:flex;align-items:center;gap:4px;">
               <button type="button" class="shelf-flat-series-tag"${seriesDrag} title="Tap to cycle · drag tag to move entire series" onclick="${compactHome ? `openBookModal('${u.items[0].book.id}')` : `cycleCoverSeriesStack('${allIdsCsv}')`}">${esc(u.seriesName)} · ${count}</button>
-              ${!compactHome && u.seriesKey ? `<button type="button" class="series-flip-mini" title="Stand this series upright" onclick="event.stopPropagation();toggleSeriesShelfOrientation('${esc(u.seriesKey)}', true)">◫</button>` : ''}
+              ${!compactHome && u.seriesKey ? `<button type="button" class="series-flip-mini" title="Stand this series upright" onclick="event.stopPropagation();toggleSeriesShelfOrientation('${esc(u.seriesKey).replace(/'/g, "\\'")}', true)">◫</button>` : ''}
             </div>
           ` : ''}
           ${stackHtml}
@@ -9712,7 +9708,7 @@ function startNightstandBook(bookId) {
   const b = appState.data.books.find(x => x.id === bookId);
   if (!b) return;
   b.status = 'reading';
-  if (!b.startDate) b.startDate = new Date().toISOString().slice(0,10);
+  if (!b.startDate) b.startDate = getTodayIso();
   const reading = appState.data.books.filter(x => x.status === 'reading');
   appState.nightstandIdx = Math.max(0, reading.findIndex(x => x.id === bookId));
   scheduleSave(); updateSidebarCounts(); renderCurrentView();
@@ -9722,7 +9718,7 @@ function startNightstandBook(bookId) {
 function openModal(html, allowOutsideClose=true) {
   const ov = document.getElementById('modal-overlay');
   ov.dataset.closeOutside = allowOutsideClose ? '1' : '0';
-  closeBlossomSelectMenu();
+  closeBlossomSelectMenu(); closeBlossomDateMenu(); closeBlossomColorMenu();
   document.getElementById('modal-container').innerHTML = html;
   enhanceAllBlossomControls(document.getElementById('modal-container'));
   ov.classList.add('open');
@@ -9776,7 +9772,7 @@ function openQuickLogModal(bookId) {
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
         <span class="mono" style="font-size:11px;color:var(--ink-muted);">reading date</span>
-        <input id="log-date-inp" type="date" class="field-input" style="width:auto;padding:5px 10px;font-size:12px;" value="${new Date().toISOString().slice(0,10)}" />
+        <input id="log-date-inp" type="date" class="field-input" style="width:auto;padding:5px 10px;font-size:12px;" value="${getTodayIso()}" />
       </div>
       <div style="display:flex;align-items:center;justify-content:center;gap:18px;margin:10px 0;">
         <button class="pill-btn dark" style="width:42px;height:42px;font-size:20px;padding:0;" title="-1 page" onclick="stepLogVal(-1)">−</button>
@@ -9845,7 +9841,7 @@ function commitQuickLog() {
   if (!b) return;
   const diff = Math.max(0, window._logVal - (b.currentPage || 0));
   b.currentPage = window._logVal;
-  const dt = document.getElementById('log-date-inp')?.value || new Date().toISOString().slice(0,10);
+  const dt = document.getElementById('log-date-inp')?.value || getTodayIso();
   if (diff > 0) appState.data.sessions.unshift({ id: uid('s'), date: dt, bookId: b.id, pages: diff, minutes: Math.round(diff * 1.1) });
   // Sync buddy read progress (both local & real shared multi-user circles!)
   (appState.data.buddyReads || []).forEach(br => { if (br.bookId === b.id && br.members[0]) br.members[0].page = b.currentPage; });
@@ -10656,6 +10652,7 @@ function openBookModal(bookId, defaultStatus='tbr', prefill=null) {
   let book;
   if (bookId) {
     const found = appState.data.books.find(b => b.id === bookId);
+    if (!found) { showToast('That book is no longer in your library'); return; }
     book = JSON.parse(JSON.stringify(found));
     book._isNew = false;
   } else {
@@ -10668,7 +10665,7 @@ function openBookModal(bookId, defaultStatus='tbr', prefill=null) {
       genre: '', subgenre: '', fiction: true, isbn: '', asin: '', publisher: '', edition: '', language: 'English',
       narrator: '', audience: '', timePeriod: '', timeline: '', ending: '',
       universe: '', series: '', seriesIndex: '', seriesTotal: '', subSeries: '', subSeriesIndex: '', extraSeries: [], isNovella: false, readsStandalone: false, isPostSeries: false, chronologicalOrder: '', worldMap: '', worldMapNote: '', synopsis: '',
-      addedDate: new Date().toISOString().slice(0,10), startDate: defaultStatus === 'reading' ? new Date().toISOString().slice(0,10) : '', finishDate: '', rereads: [],
+      addedDate: getTodayIso(), startDate: defaultStatus === 'reading' ? getTodayIso() : '', finishDate: '', rereads: [],
       copyStatus: 'purchased', subscription: '', kindleUnlimited: false, audiobookAvail: 'available',
       fullPrice: '', paidPrice: '', boughtDate: '', whereBought: '', priceRange: 2, condition: 'new',
       moods: [], tropes: [], warnings: [], tags: [], kinks: [], spice: 0, spiceStyle: 'closed', spiceNote: '', tears: 0, pace: 'medium',
@@ -10771,7 +10768,7 @@ function renderBookModal() {
         <div class="sec-label"><span>about</span><span class="mono">${b.status === 'reading' ? '🕯️ on nightstand' : esc(b.status)}</span></div>
         <p style="font-size:13.5px;line-height:1.65;color:var(--ink-muted);">${esc(b.synopsis) || 'No synopsis added yet.'}</p>
         <div style="display:flex;gap:8px;margin-top:14px;flex-wrap:wrap;">
-          <button class="pill-btn light" style="flex:1;" onclick="openQuickNoteModal('quote','${b.id}')">+ quote</button>
+          <button class="pill-btn light" style="flex:1;" onclick="openQuickNoteModal('quote','${b.id}', true)">+ quote</button>
           <button class="pill-btn light" style="flex:1;" onclick="appState.editingBookTab='thoughts';renderBookModal();">edit review</button>
           ${b.status !== 'reading' ? `<button class="pill-btn accent" onclick="bmUpdate('status','reading',true);showToast('Placed on nightstand (save to keep)');">🕯️ put on nightstand</button>` : ''}
         </div>
@@ -10793,7 +10790,7 @@ function renderBookModal() {
       <div class="section-divider-card">
         <div class="sec-label"><span>reads & dates</span><button class="mono" style="color:var(--accent);font-size:11px;" onclick="appState.editingBookTab='reading';renderBookModal();">edit ›</button></div>
         <div class="mono" style="font-size:12px;margin-bottom:10px;">${b.startDate ? `this read · ${b.startDate}` : 'not started'} ${b.finishDate ? `– ${b.finishDate}` : ''}</div>
-        <button class="pill-btn light" style="font-size:12px;padding:6px 12px;" onclick="appState.editingBook.rereads=appState.editingBook.rereads||[];appState.editingBook.rereads.push({start:new Date().toISOString().slice(0,10),end:''});appState.editingBookDirty=true;renderBookModal();">+ start a re-read</button>
+        <button class="pill-btn light" style="font-size:12px;padding:6px 12px;" onclick="appState.editingBook.rereads=appState.editingBook.rereads||[];appState.editingBook.rereads.push({start:getTodayIso(),end:''});appState.editingBookDirty=true;renderBookModal();">+ start a re-read</button>
       </div>
     `;
   } else if (tab === 'the-book') {
@@ -11125,7 +11122,7 @@ function renderBookModal() {
           <div><label class="field-label">start date</label><input type="date" class="field-input" value="${esc(b.startDate)}" oninput="bmUpdate('startDate',this.value)" /></div>
           <div><label class="field-label">finish date</label><input type="date" class="field-input" value="${esc(b.finishDate)}" oninput="bmUpdate('finishDate',this.value)" /></div>
         </div>
-        <button class="pill-btn light" style="font-size:12px;padding:7px 14px;" onclick="appState.editingBook.rereads=appState.editingBook.rereads||[];appState.editingBook.rereads.push({start:new Date().toISOString().slice(0,10),end:''});appState.editingBookDirty=true;renderBookModal();">+ add a re-read (${(b.rereads||[]).length})</button>
+        <button class="pill-btn light" style="font-size:12px;padding:7px 14px;" onclick="appState.editingBook.rereads=appState.editingBook.rereads||[];appState.editingBook.rereads.push({start:getTodayIso(),end:''});appState.editingBookDirty=true;renderBookModal();">+ add a re-read (${(b.rereads||[]).length})</button>
       </div>
     `;
   } else if (tab === 'copy') {
@@ -11718,7 +11715,7 @@ async function applyVerifiedCoverUrl(candidateUrl, bookObj, labelHint='') {
 
   // 2) If browser blocked the image (hotlink / Cloudflare), ask Supabase book-bridge Edge Function to fetch & compress it server-side!
   if (getBookBridgeEndpoint()) {
-    setGoodreadsCoverStatus('⏳ Image blocked by hotlink protection — importing via Book Bridge...', 'loading');
+    setGoodreadsCoverStatus('⏳ Importing protected cover image...', 'loading');
     const fetched = await callBookBridgeEdge({ action: 'fetch_image_data', url: norm }, { timeoutMs: 11000 });
     if (!appState.editingBook || appState.editingBook.id !== bookObj.id) return { ok: false };
     if (fetched?.ok && fetched.dataUrl) {
@@ -11726,8 +11723,8 @@ async function applyVerifiedCoverUrl(candidateUrl, bookObj, labelHint='') {
       bookObj.cover = compressed;
       appState.editingBookDirty = true;
       renderBookModal();
-      setGoodreadsCoverStatus(`✓ ${labelHint || 'Hotlink-protected cover'} imported via Book Bridge!`, 'ok');
-      showToast('Cover imported via Book Bridge ✨');
+      setGoodreadsCoverStatus(`✓ ${labelHint || 'Cover'} imported!`, 'ok');
+      showToast('Cover imported ✨');
       return { ok: true, url: compressed, viaBridge: true };
     }
   }
@@ -11744,7 +11741,7 @@ async function resolveAnyWebpageUrlIntoEditor(rawUrl, applyMeta=true) {
   const slugTitle = isGr ? extractGoodreadsTitleFromUrl(trimmed) : '';
   if (isGr && !b.link) bmUpdate('link', canon, false);
 
-  setGoodreadsCoverStatus(`⏳ Resolving cover from ${isGr ? 'Goodreads' : 'link'} via Book Bridge...`, 'loading');
+  setGoodreadsCoverStatus(`⏳ Fetching cover from ${isGr ? 'Goodreads' : 'link'}...`, 'loading');
 
   // 1) Primary path: Server-side Supabase Edge Function (reliable for Goodreads, Pinterest pin.it/pin, FairyLoot, Illumicrate, Waterstones, B&N!)
   let bridgeRes = null;
@@ -11809,16 +11806,11 @@ async function resolveAnyWebpageUrlIntoEditor(rawUrl, applyMeta=true) {
 
   const noBridge = !bridgeRes || bridgeRes.code === 'NO_ENDPOINT' || bridgeRes.code === 'HTTP_404' || bridgeRes.code === 'NETWORK';
   const hint = noBridge
-    ? `Webpage link needs the <b>book-bridge</b> Supabase Edge Function (see Settings) — or right-click the photo → <b>Copy image address</b>.`
+    ? `Could not pull a cover from that webpage — right-click / long-press the photo → <b>Copy image address</b> or upload it.`
     : `✕ ${esc(bridgeRes?.error || 'Could not extract a cover from that webpage')} — copy the direct image address or upload instead.`;
   setGoodreadsCoverStatus(hint, 'err');
   showToast('Could not extract cover from that webpage link');
   return false;
-}
-
-// Backwards-compatible alias
-async function resolveGoodreadsUrlIntoEditor(rawUrl, applyMeta=true) {
-  return resolveAnyWebpageUrlIntoEditor(rawUrl, applyMeta);
 }
 
 window._coverVerifySeq = 0;
@@ -11858,7 +11850,7 @@ function handleLiveCoverUrlInput(val) {
     const res = await applyVerifiedCoverUrl(norm, appState.editingBook, 'Image verified');
     if (seq !== window._coverVerifySeq) return;
     if (!res.ok) {
-      setGoodreadsCoverStatus('✕ Image failed to load (blocked or not a direct image) — try Copy image address, deploy Book Bridge, or Upload.', 'err');
+      setGoodreadsCoverStatus('✕ Image failed to load (blocked or not a direct image) — try Copy image address or Upload.', 'err');
     }
   }, 320);
 }
@@ -11980,7 +11972,7 @@ async function autoFetchCoverForEditingBook() {
   const b = appState.editingBook;
   if (!b) return;
   if (!b.title && !b.isbn) { showToast('Enter a title or ISBN first'); return; }
-  showToast('Searching Apple Books, Goodreads & Open Library for cover...');
+  showToast('Searching Hardcover, Apple Books, Goodreads & Open Library for cover...');
   const url = await fetchMultiSourceCover(b.title, b.author, b.isbn);
   if (url) {
     storeCoverInCache(b, url);
@@ -12486,8 +12478,8 @@ function renderAutoFillResults(results, boxId, mode='editor') {
 
   if (!results.length) {
     const hcNote = (appState.apiSearchSource === 'hardcover' && (!window._bookBridgeState.ok || !window._bookBridgeState.hardcoverConfigured))
-      ? ' Hardcover requires the book-bridge Supabase Edge Function + HARDCOVER_API_TOKEN secret (check Settings → Book Bridge).'
-      : ' Try removing punctuation/commas, or deploy the Book Bridge + Hardcover Edge Function in Settings for indie & Kindle Unlimited books.';
+      ? ' Hardcover search is currently unavailable — try All Sources or another tab.'
+      : ' Try removing punctuation/commas or searching by author name or ISBN.';
     box.innerHTML = boxId === 'bm-title-suggest' ? '' : `<div class="mono" style="font-size:11.5px;color:var(--ink-muted);padding:8px;">No books found.${hcNote}</div>`;
     return;
   }
@@ -12514,7 +12506,7 @@ async function searchBooksApi() {
   const q = (inp?.value || '').trim();
   if (!q || !box) return;
   if (isSupportedWebpageUrl(q)) {
-    box.innerHTML = `<div class="mono" style="font-size:11.5px;color:var(--accent);padding:8px;">Link detected — resolving cover &amp; book details via Book Bridge...</div>`;
+    box.innerHTML = `<div class="mono" style="font-size:11.5px;color:var(--accent);padding:8px;">Link detected — fetching cover &amp; book details...</div>`;
     await resolveAnyWebpageUrlIntoEditor(q, true);
     return;
   }
@@ -12903,7 +12895,7 @@ function renderEditionGalleryGrid() {
 
   if (!shown.length) {
     const hcTip = f === 'hc' && (!window._bookBridgeState.ok || !window._bookBridgeState.hardcoverConfigured)
-      ? ' Deploy the book-bridge Edge Function + HARDCOVER_API_TOKEN secret in Settings to unlock FairyLoot, Illumicrate & Hardcover editions!'
+      ? ' No Hardcover editions returned for this query — try another tab or the quick-search buttons below!'
       : ' Try another tab or use the Special Edition quick-search buttons below!';
     box.innerHTML = `<div class="mono" style="font-size:11.5px;color:var(--ink-muted);grid-column:1/-1;padding:18px;text-align:center;">No covers in this tab.${hcTip}</div>`;
     return;
@@ -12961,7 +12953,7 @@ async function applyPastedCoverFromGallery() {
     showToast('Special edition cover verified & applied ✨');
   } else {
     renderBookModal();
-    setGoodreadsCoverStatus('✕ That image link failed to load — try Copy image address, deploy Book Bridge, or Upload.', 'err');
+    setGoodreadsCoverStatus('✕ That image link failed to load — try Copy image address or Upload.', 'err');
     showToast('Image link failed to load');
   }
 }
@@ -13016,7 +13008,7 @@ function openOnlineSpineSearchModal() {
           <a class="spine-web-link" href="https://www.goodreads.com/search?q=${encGrQ}" target="_blank" rel="noopener noreferrer">📚 Goodreads editions</a>
         </div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <input id="sf-paste-url" class="field-input" style="flex:1;min-width:190px;font-size:12px;" value="${esc(b.spineImage || '')}" placeholder="Paste copied spine image URL (https://...)..." />
+          <input id="sf-paste-url" class="field-input" style="flex:1;min-width:190px;font-size:12px;" value="${esc(b.spineImage || '')}" placeholder="Paste spine image URL or Pinterest pin link (https://...)..." onkeydown="if(event.key==='Enter')applyPastedSpineUrlFromFinder()" />
           <button type="button" class="pill-btn accent" style="padding:9px 15px;font-size:12px;" onclick="applyPastedSpineUrlFromFinder()">apply spine</button>
           <label class="pill-btn light" style="padding:9px 13px;font-size:12px;cursor:pointer;">↑ upload<input type="file" accept="image/*" style="display:none;" onchange="handleBookCoverUpload(this,'spineImage');closeConfirmModal();" /></label>
         </div>
@@ -13124,14 +13116,46 @@ function applyOnlineSpineEdition(idx, alsoCover=false) {
   renderBookModal();
 }
 
-function applyPastedSpineUrlFromFinder() {
+async function applyPastedSpineUrlFromFinder() {
   const raw = (document.getElementById('sf-paste-url')?.value || '').trim();
-  const norm = normalizeCoverUrl(raw);
-  if (!norm) { showToast('Paste a direct spine image URL first'); return; }
-  bmUpdate('spineImage', norm, false);
-  closeConfirmModal();
-  renderBookModal();
-  showToast('Spine image URL applied ✨');
+  if (!raw) { showToast('Paste a spine image URL or Pinterest pin link first'); return; }
+  let targetUrl = normalizeCoverUrl(raw);
+
+  if (isSupportedWebpageUrl(raw)) {
+    showToast('Extracting spine photo from link...');
+    const res = await callBookBridgeEdge({ action: 'resolve_link', url: raw }, { timeoutMs: 11000 });
+    if (res?.ok && res.cover) {
+      targetUrl = normalizeCoverUrl(res.cover);
+    } else {
+      showToast('Could not extract image from that page — right-click photo → Copy image address');
+      return;
+    }
+  }
+
+  if (!targetUrl) { showToast('Invalid image URL'); return; }
+  showToast('Verifying spine image...');
+  const check = await verifyImageLoadInBrowser(targetUrl, 6000);
+  if (check.ok) {
+    bmUpdate('spineImage', targetUrl, false);
+    closeConfirmModal();
+    renderBookModal();
+    showToast('Spine image verified & applied ✨');
+    return;
+  }
+
+  if (getBookBridgeEndpoint()) {
+    const fetched = await callBookBridgeEdge({ action: 'fetch_image_data', url: targetUrl }, { timeoutMs: 11000 });
+    if (fetched?.ok && fetched.dataUrl) {
+      const compressed = await compressDataUrlForCover(fetched.dataUrl, 480);
+      bmUpdate('spineImage', compressed, false);
+      closeConfirmModal();
+      renderBookModal();
+      showToast('Spine image imported ✨');
+      return;
+    }
+  }
+
+  showToast('Spine image failed to load — try Copy image address or Upload');
 }
 
 async function fetchAllMissingUserCovers() {
@@ -13178,7 +13202,12 @@ function handleBookCoverUpload(input, field='cover') {
   const file = input.files?.[0];
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = e => { bmUpdate(field, e.target.result, true); showToast(field === 'spineImage' ? 'Spine uploaded' : field === 'worldMap' ? 'World map uploaded 🗺️' : 'Cover uploaded'); };
+  reader.onload = async e => {
+    const maxW = field === 'worldMap' ? 1400 : (field === 'spineImage' ? 480 : 720);
+    const compressed = await compressDataUrlForCover(e.target.result, maxW);
+    bmUpdate(field, compressed, true);
+    showToast(field === 'spineImage' ? 'Spine uploaded ✨' : field === 'worldMap' ? 'World map uploaded 🗺️' : 'Cover uploaded ✨');
+  };
   reader.readAsDataURL(file);
 }
 
@@ -13194,7 +13223,7 @@ function saveEditingBook() {
       if (word && !appState.data.notes.some(n => n.type === 'word' && (n.word || '').toLowerCase() === word.toLowerCase())) {
         appState.data.notes.unshift({
           id: uid('n'), type: 'word', bookId: b.id, bookTitle: b.title, word, meaning: parts[1] || '', translation: parts[2] || '',
-          known: false, html: `<b>${esc(word)}</b> — ${esc(parts[1] || '')}`, date: new Date().toISOString().slice(0,10)
+          known: false, html: `<b>${esc(word)}</b> — ${esc(parts[1] || '')}`, date: getTodayIso()
         });
       }
     });
@@ -14047,7 +14076,7 @@ function quickAddMissingSeriesSlot(seriesName, indexNum, title, mode='tbr') {
     favourite: false, recommend: '', detailedScore: null, genre: s.genre || 'Fantasy', subgenre: '', fiction: true,
     isbn: '', asin: '', publisher: '', edition: '', language: 'English', narrator: '', audience: '', timePeriod: '',
     timeline: '', ending: '', universe: s.universe || '', series: seriesName, seriesIndex: indexNum, seriesTotal: s.totalMain,
-    synopsis: '', addedDate: new Date().toISOString().slice(0,10), startDate: '', finishDate: '', rereads: [],
+    synopsis: '', addedDate: getTodayIso(), startDate: '', finishDate: '', rereads: [],
     copyStatus: mode === 'wishlist' ? 'wishlist' : 'purchased', subscription: '', kindleUnlimited: false,
     audiobookAvail: 'available', fullPrice: '', paidPrice: '', boughtDate: '', whereBought: '', priceRange: 2,
     condition: 'new', moods: [], tropes: [], warnings: [], tags: [], kinks: [], spice: 0, spiceStyle: 'closed',
@@ -14244,9 +14273,9 @@ function addSeriesApiResult(idx) {
     fiction: true, isbn: '', asin: '', publisher: '', edition: '', language: 'English',
     narrator: '', audience: '', timePeriod: '', timeline: '', ending: '', universe: s.universe || '',
     series: seriesName, seriesIndex: bookIdx, seriesTotal: Math.max(s.totalMain, Math.ceil(Number(bookIdx) || 1)),
-    synopsis: '', addedDate: new Date().toISOString().slice(0,10),
-    startDate: statusVal === 'reading' ? new Date().toISOString().slice(0,10) : '',
-    finishDate: statusVal === 'finished' ? new Date().toISOString().slice(0,10) : '', rereads: [],
+    synopsis: '', addedDate: getTodayIso(),
+    startDate: statusVal === 'reading' ? getTodayIso() : '',
+    finishDate: statusVal === 'finished' ? getTodayIso() : '', rereads: [],
     copyStatus: isWish ? 'wishlist' : 'purchased', subscription: '', kindleUnlimited: false,
     audiobookAvail: 'available', fullPrice: '', paidPrice: '', boughtDate: '', whereBought: '', priceRange: 2,
     condition: 'new', moods: [], tropes: [], warnings: [], tags: [], kinks: [], spice: 0, spiceStyle: 'closed',
@@ -14286,9 +14315,9 @@ function commitQuickAddBookToSeries() {
     fiction: true, isbn: '', asin: '', publisher: '', edition: '', language: 'English',
     narrator: '', audience: '', timePeriod: '', timeline: '', ending: '', universe: s.universe || '',
     series: seriesName, seriesIndex: bookIdx, seriesTotal: Math.max(s.totalMain, Math.ceil(Number(bookIdx) || 1)),
-    synopsis: '', addedDate: new Date().toISOString().slice(0,10),
-    startDate: statusVal === 'reading' ? new Date().toISOString().slice(0,10) : '',
-    finishDate: statusVal === 'finished' ? new Date().toISOString().slice(0,10) : '', rereads: [],
+    synopsis: '', addedDate: getTodayIso(),
+    startDate: statusVal === 'reading' ? getTodayIso() : '',
+    finishDate: statusVal === 'finished' ? getTodayIso() : '', rereads: [],
     copyStatus: isWish ? 'wishlist' : 'purchased', subscription: '', kindleUnlimited: false,
     audiobookAvail: 'available', fullPrice: '', paidPrice: '', boughtDate: '', whereBought: '', priceRange: 2,
     condition: 'new', moods: [], tropes: [], warnings: [], tags: [], kinks: [], spice: 0, spiceStyle: 'closed',
@@ -14770,7 +14799,6 @@ function openNewCollectionModal() {
   window._ncColBooks = new Set();
   renderNewCollectionModal();
 }
-function promptNewCollection() { openNewCollectionModal(); }
 function renderNewCollectionModal() {
   const cols = ['#E27A9E','#6EA1D4','#7D9E7A','#E5A952','#9988BC','#D98365','#3A3432'];
   const curColor = window._ncColColor || '#E27A9E';
@@ -15395,7 +15423,7 @@ function onShelfDragStart(e) {
   setShelfDropBanner(lbl);
 }
 
-function onShelfDragEnd() {
+function onShelfDragEnd(_e) {
   cancelShelfDrag();
 }
 
@@ -15848,9 +15876,10 @@ function openScanSpinesModal(idx=0) {
 function handleScanSpineFile(input, bookId, idx) {
   const f = input.files?.[0]; if (!f) return;
   const r = new FileReader();
-  r.onload = e => {
+  r.onload = async e => {
+    const compressed = await compressDataUrlForCover(e.target.result, 480);
     const b = appState.data.books.find(x => x.id === bookId);
-    if (b) { b.spineImage = e.target.result; scheduleSave(); }
+    if (b) { b.spineImage = compressed; scheduleSave(); }
     showToast('Spine saved ✨');
     openScanSpinesModal(idx + 1);
   };
@@ -16222,7 +16251,11 @@ function exportJournalTxt() {
 function handleJournalPhotoCover(input) {
   const f = input.files?.[0]; if (!f) return;
   const r = new FileReader();
-  r.onload = e => { appState.data.settings.journalCoverPhoto = e.target.result; scheduleSave(); renderNotesView(); showToast('Journal photo cover set ✨'); };
+  r.onload = async e => {
+    const compressed = await compressDataUrlForCover(e.target.result, 720);
+    appState.data.settings.journalCoverPhoto = compressed;
+    scheduleSave(); renderNotesView(); showToast('Journal photo cover set ✨');
+  };
   r.readAsDataURL(f);
 }
 function markWordKnown(id, known) {
@@ -16590,17 +16623,24 @@ function refreshQuickNoteCharUI() {
   }
 }
 
-function openQuickNoteModal(type='quote', preBookId='') {
+function openQuickNoteModal(type='quote', preBookId='', nested=false) {
+  const useNested = !!nested || !!appState.editingBook;
+  window._qnNested = useNested;
   const initChars = getBookCharacterNames(preBookId);
-  openModal(`
+  const bookList = [...appState.data.books];
+  if (appState.editingBook && !bookList.some(x => x.id === appState.editingBook.id)) {
+    bookList.unshift(appState.editingBook);
+  }
+  const closeCall = useNested ? 'closeConfirmModal()' : 'closeModal(true)';
+  const modalHtml = `
     <div class="modal-card narrow" style="padding:24px;max-height:92vh;overflow-y:auto;">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;"><h3 id="qn-modal-title" style="font-weight:800;font-size:20px;">add a ${type}<span class="accent-star">*</span></h3><button onclick="closeModal(true)">✕</button></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;"><h3 id="qn-modal-title" style="font-weight:800;font-size:20px;">add a ${type}<span class="accent-star">*</span></h3><button type="button" onclick="${closeCall}">✕</button></div>
       <div class="form-grid-2" style="margin-bottom:12px;">
         <div><label class="field-label">type</label><select id="qn-type" class="field-select" onchange="refreshQuickNoteCharUI()"><option value="quote" ${type==='quote'?'selected':''}>quote</option><option value="note" ${type==='note'?'selected':''}>note</option><option value="word" ${type==='word'?'selected':''}>vocabulary word</option></select></div>
         <div><label class="field-label">page (optional)</label><input id="qn-page" type="number" class="field-input" placeholder="e.g. 142" /></div>
       </div>
       <div class="form-grid-2" style="margin-bottom:12px;">
-        <div><label class="field-label">book</label><select id="qn-book" class="field-select" onchange="refreshQuickNoteCharUI()"><option value="">general / no book</option>${appState.data.books.map(b => `<option value="${b.id}" ${b.id===preBookId?'selected':''}>${esc(b.title)}</option>`).join('')}</select></div>
+        <div><label class="field-label">book</label><select id="qn-book" class="field-select" onchange="refreshQuickNoteCharUI()"><option value="">general / no book</option>${bookList.map(b => `<option value="${b.id}" ${b.id===preBookId?'selected':''}>${esc(b.title || 'Untitled book')}</option>`).join('')}</select></div>
         <div><label class="field-label">tags (comma-separated)</label><input id="qn-tags" class="field-input" placeholder="hope, beauty, love" /></div>
       </div>
       <div id="qn-char-wrap" style="margin-bottom:12px;${type==='quote'?'':'display:none;'}">
@@ -16613,18 +16653,27 @@ function openQuickNoteModal(type='quote', preBookId='') {
       <label class="field-label">content (bold · italic · underline · strikethrough)</label>
       <div class="rte-wrap" style="margin-bottom:16px;">
         <div class="rte-toolbar">
-          <button class="rte-btn" onclick="execRichCmd('bold','qn-rte')"><b>B</b></button>
-          <button class="rte-btn" onclick="execRichCmd('italic','qn-rte')"><i>I</i></button>
-          <button class="rte-btn" onclick="execRichCmd('underline','qn-rte')"><u>U</u></button>
-          <button class="rte-btn" onclick="execRichCmd('strikeThrough','qn-rte')"><s>S</s></button>
-          <button class="rte-swatch" style="background:#FFE699;" onclick="execRichCmd('hilite','qn-rte',null,'#FFE699')"></button>
-          <button class="rte-swatch" style="background:#FAD2E1;" onclick="execRichCmd('hilite','qn-rte',null,'#FAD2E1')"></button>
+          <button type="button" class="rte-btn" onclick="execRichCmd('bold','qn-rte')"><b>B</b></button>
+          <button type="button" class="rte-btn" onclick="execRichCmd('italic','qn-rte')"><i>I</i></button>
+          <button type="button" class="rte-btn" onclick="execRichCmd('underline','qn-rte')"><u>U</u></button>
+          <button type="button" class="rte-btn" onclick="execRichCmd('strikeThrough','qn-rte')"><s>S</s></button>
+          <button type="button" class="rte-swatch" style="background:#FFE699;" onclick="execRichCmd('hilite','qn-rte',null,'#FFE699')"></button>
+          <button type="button" class="rte-swatch" style="background:#FAD2E1;" onclick="execRichCmd('hilite','qn-rte',null,'#FAD2E1')"></button>
         </div>
         <div id="qn-rte" class="rte-editor" contenteditable="true" data-placeholder="Type your quote, note, or word — meaning..."></div>
       </div>
-      <button class="pill-btn dark" style="width:100%;" onclick="commitQuickNote()">save to notes</button>
+      <button type="button" class="pill-btn dark" style="width:100%;" onclick="commitQuickNote()">save to notes</button>
     </div>
-  `);
+  `;
+  if (useNested) {
+    closeBlossomSelectMenu(); closeBlossomDateMenu(); closeBlossomColorMenu();
+    const ct = document.getElementById('confirm-container');
+    ct.innerHTML = modalHtml;
+    enhanceAllBlossomControls(ct);
+    document.getElementById('confirm-overlay').classList.add('open');
+  } else {
+    openModal(modalHtml);
+  }
 }
 function commitQuickNote() {
   const ed = document.getElementById('qn-rte');
@@ -16633,15 +16682,23 @@ function commitQuickNote() {
   const bookId = document.getElementById('qn-book').value;
   const tags = document.getElementById('qn-tags').value.split(',').map(x=>x.trim().replace(/^#/,'')).filter(Boolean);
   const character = type === 'quote' ? (document.getElementById('qn-character')?.value || '').trim() : '';
-  const b = appState.data.books.find(x => x.id === bookId);
+  const b = appState.data.books.find(x => x.id === bookId) || (appState.editingBook && appState.editingBook.id === bookId ? appState.editingBook : null);
   const txt = ed.innerText.trim();
   const wordParts = type === 'word' ? txt.split(/[-—:]/).map(x=>x.trim()) : [];
   appState.data.notes.unshift({
-    id: uid('n'), type, bookId, bookTitle: b ? b.title : (type === 'word' ? (wordParts[0] || 'word') : 'a passing thought'),
+    id: uid('n'), type, bookId, bookTitle: b ? (b.title || 'Untitled book') : (type === 'word' ? (wordParts[0] || 'word') : 'a passing thought'),
     character, word: wordParts[0] || '', meaning: wordParts[1] || txt, translation: wordParts[2] || '', known: false,
-    page: document.getElementById('qn-page').value || '', tags, html: sanitizeRich(ed.innerHTML), date: new Date().toISOString().slice(0,10)
+    page: document.getElementById('qn-page').value || '', tags, html: sanitizeRich(ed.innerHTML), date: getTodayIso()
   });
-  scheduleSave(); closeModal(true); updateSidebarCounts();
+  scheduleSave();
+  if (window._qnNested) {
+    window._qnNested = false;
+    closeConfirmModal();
+    if (appState.editingBook) renderBookModal();
+  } else {
+    closeModal(true);
+  }
+  updateSidebarCounts();
   if (appState.view === 'notes') renderNotesView();
   showToast('Saved to notes ✨');
 }
@@ -18123,7 +18180,7 @@ async function loadSharedBuddyCircles(silent=false) {
   } catch (e) {
     appState.buddyCloudLoading = false;
     appState.buddyCloudReady = false;
-    appState.buddyCloudError = e?.message || 'Shared circles unavailable — check Supabase grants/tables';
+    appState.buddyCloudError = e?.message || 'Shared circles are temporarily unavailable';
     if (appState.view === 'buddy') renderBuddyView();
     if (!silent) showToast('Buddy sync error: ' + appState.buddyCloudError);
     return false;
@@ -18638,7 +18695,7 @@ async function commitInviteFriendsToCircle(brId) {
       showToast(`Invited ${freshEmails.length} ${freshEmails.length===1?'friend':'friends'}! 📩`);
       return;
     } catch (e) {
-      showToast('Invite failed: ' + (e?.message || 'check Supabase permissions'));
+      showToast('Invite failed: ' + (e?.message || 'please try again'));
       return;
     }
   }
@@ -19750,8 +19807,9 @@ function handleCrushPhotoUpload(input) {
   const f = input.files?.[0];
   if (!f) return;
   const r = new FileReader();
-  r.onload = e => {
-    window._crushDraft.photo = e.target.result;
+  r.onload = async e => {
+    if (!window._crushDraft) return;
+    window._crushDraft.photo = await compressDataUrlForCover(e.target.result, 520);
     renderCrushModal();
     showToast('Photo added ✨');
   };
@@ -21196,7 +21254,7 @@ function pickBracketWinner(idx) { const pair = window._brPool.splice(0, 2); wind
    SLIDE-OVER DRAWERS: PROFILE, THEME & DECOR, SETTINGS, EXPORT, SUBS, AUTH
    ========================================================================== */
 function openDrawerHtml(html) { closeBlossomSelectMenu(); closeBlossomDateMenu(); closeBlossomColorMenu(); const dp = document.getElementById('drawer-panel'); dp.innerHTML = html; enhanceAllBlossomControls(dp); document.getElementById('drawer-overlay').classList.add('open'); }
-function closeDrawer() { closeBlossomSelectMenu(); appState.activeDrawer = null; document.getElementById('drawer-overlay').classList.remove('open'); }
+function closeDrawer() { closeBlossomSelectMenu(); closeBlossomDateMenu(); closeBlossomColorMenu(); appState.activeDrawer = null; appState.activeChatCircleId = null; document.getElementById('drawer-overlay').classList.remove('open'); }
 function handleDrawerOverlayClick(e) { if (e.target.id === 'drawer-overlay') closeDrawer(); }
 
 function openDrawer(type) {
@@ -21228,7 +21286,7 @@ function openDrawer(type) {
         </div>
         <div class="card" style="padding:13px 16px;display:flex;justify-content:space-between;align-items:center;">
           <span style="font-weight:700;font-size:14px;">app version</span>
-          <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">v27.8 · blossom*</span>
+          <span class="mono" style="font-size:11.5px;color:var(--ink-muted);">v27.10 · blossom*</span>
         </div>
 
         <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:10px;">
@@ -21367,26 +21425,6 @@ function openDrawer(type) {
           </div>
           <button class="pill-btn accent" style="padding:7px 13px;font-size:11.5px;flex-shrink:0;" onclick="fetchAllMissingUserCovers()">✨ fetch</button>
         </div>
-        <div class="sec-label"><span>book bridge edge function (hardcover + real link resolver)</span></div>
-        <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px;margin-bottom:20px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
-            <div>
-              <div style="font-weight:700;font-size:13.5px;">Hardcover API &amp; webpage cover resolver</div>
-              <div class="mono" style="font-size:10px;color:var(--ink-muted);margin-top:2px;">
-                ${window._bookBridgeState.checked
-                  ? (window._bookBridgeState.ok
-                      ? `✓ Connected · Hardcover: ${window._bookBridgeState.hardcoverConfigured ? 'active' : 'token secret not set'} · Link Resolver: active`
-                      : `✕ ${esc(window._bookBridgeState.error || 'Not reachable')}`)
-                  : (getBookBridgeEndpoint() ? 'Endpoint ready — tap Test to verify deployment' : 'Add your Supabase URL to enable')}
-              </div>
-            </div>
-            <button type="button" class="pill-btn accent" style="padding:6px 12px;font-size:11px;flex-shrink:0;" onclick="testBookBridgeConnection(true)">🧪 test</button>
-          </div>
-          <div>
-            <label class="field-label" style="font-size:10px;">edge function url (auto-filled from your Supabase project)</label>
-            <input class="field-input mono" style="font-size:11px;padding:7px 10px;" value="${esc(getBookBridgeEndpoint())}" placeholder="https://YOUR-PROJECT.supabase.co/functions/v1/book-bridge" onchange="localStorage.setItem('otium_bridge_url', this.value.trim());window._bookBridgeState={checked:false,ok:false,hardcoverConfigured:false,error:''};showToast('Book Bridge URL saved — click Test');" />
-          </div>
-        </div>
         ${syncCardHtml}
       </div>
     `);
@@ -21430,12 +21468,6 @@ function openDrawer(type) {
   }
 }
 
-function saveSupabaseConfig() {
-  localStorage.setItem('otium_sb_url', document.getElementById('sb-url-inp').value.trim());
-  localStorage.setItem('otium_sb_key', document.getElementById('sb-key-inp').value.trim());
-  if (initSupabase()) showToast('Supabase connected ☁️');
-  else showToast('Cleared or invalid Supabase config');
-}
 function exportLibraryJson() {
   const blob = new Blob([JSON.stringify(appState.data, null, 2)], { type: 'application/json' });
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'blossom-library-backup.json'; a.click(); showToast('JSON backup downloaded');
@@ -21488,13 +21520,6 @@ async function submitAuth(mode) {
   const email = document.getElementById('auth-email').value.trim();
   const password = document.getElementById('auth-pass').value;
   if (!email || !password) { showToast('Enter email and password'); return; }
-  const uInp = document.getElementById('auth-sb-url');
-  const kInp = document.getElementById('auth-sb-key');
-  if (uInp && uInp.value.trim() && kInp && kInp.value.trim()) {
-    localStorage.setItem('otium_sb_url', uInp.value.trim());
-    localStorage.setItem('otium_sb_key', kInp.value.trim());
-    initSupabase();
-  }
   if (supabaseClient) {
     try {
       const res = mode === 'signup' ? await supabaseClient.auth.signUp({ email, password }) : await supabaseClient.auth.signInWithPassword({ email, password });
@@ -21504,7 +21529,7 @@ async function submitAuth(mode) {
         openAuthModal('login');
         const info = document.createElement('div');
         info.className = 'buddy-invite-banner';
-        info.textContent = 'Account created for ' + email + '. Confirm your email link first (or turn off "Confirm email" in Supabase Authentication → Sign In / Providers for instant login).';
+        info.textContent = 'Account created for ' + email + '. Please check your inbox and confirm your email link before logging in.';
         const modalCard = document.querySelector('#modal-container .modal-card');
         const firstP = modalCard ? modalCard.querySelector('p') : null;
         if (modalCard && firstP) modalCard.insertBefore(info, firstP);
@@ -22448,7 +22473,7 @@ function subscribeCloudAnnouncementsRealtime() {
 }
 
 async function publishDeveloperAnnouncement() {
-  if (!supabaseClient) { showToast('Connect Supabase first to publish live updates'); return; }
+  if (!supabaseClient) { showToast('Cloud connection required to publish live updates'); return; }
   const ver = (document.getElementById('dev-ann-ver')?.value || APP_VERSION).trim();
   const title = (document.getElementById('dev-ann-title')?.value || '').trim();
   const message = (document.getElementById('dev-ann-msg')?.value || '').trim();
